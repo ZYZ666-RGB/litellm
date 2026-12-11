@@ -1,18 +1,25 @@
 import re
-from collections.abc import Generator, Iterator, Mapping
+from collections.abc import Callable, Generator, Iterator, Mapping
 from contextlib import contextmanager
-from contextvars import ContextVar
-from typing import Any, Final
+from contextvars import ContextVar, Token
+from types import MappingProxyType
+from typing import Final
+
+from pydantic import TypeAdapter
 
 from litellm.types.utils import (
     ARIZE_OTLP_PROTOCOLS,
+    BAGGAGE_METADATA_KEYS_VAR,
     CAPTURE_MESSAGE_CONTENT_VALUES,
+    CAPTURE_MESSAGE_CONTENT_VAR,
+    EXCLUDED_SERVICES_VAR,
     OTEL_SPAN_SCOPES,
     TRUSTED_CALLBACK_VARS_FIELD,
     StandardCallbackDynamicParams,
 )
 
 _CLIENT_CALLBACK_METADATA_SLOTS: Final[tuple[str, ...]] = ("litellm_metadata", "metadata")
+_CALLBACK_NAMES: Final = TypeAdapter(tuple[object, ...])
 _inherited_message_logging_disabled: Final[ContextVar[bool]] = ContextVar(
     "inherited_message_logging_disabled", default=False
 )
@@ -27,9 +34,30 @@ def inherit_message_logging_privacy(disabled: bool) -> Generator[None]:
         _inherited_message_logging_disabled.reset(token)
 
 
+def message_logging_is_private() -> bool:
+    """True when this call inherited message-logging privacy from its parent request."""
+    return _inherited_message_logging_disabled.get()
+
+
+def bind_message_logging_privacy() -> Token[bool] | None:
+    """Mark this call private when it is not already. The token is for ``release_message_logging_privacy``."""
+    if _inherited_message_logging_disabled.get():
+        return None
+    return _inherited_message_logging_disabled.set(True)
+
+
+def release_message_logging_privacy(token: Token[bool] | None) -> None:
+    if token is None:
+        return
+    try:
+        _inherited_message_logging_disabled.reset(token)
+    except (ValueError, RuntimeError):
+        return
+
+
 def iter_client_callback_metadata_dicts(
     kwargs: Mapping[str, object],
-) -> Iterator[tuple[str, dict[str, Any]]]:
+) -> Iterator[tuple[str, dict[str, object]]]:
     litellm_params: Final = kwargs.get("litellm_params")
     if isinstance(litellm_params, dict):
         nested: Final = litellm_params.get("metadata")
@@ -99,6 +127,14 @@ def validate_capture_message_content_value(value: str) -> None:
         )
 
 
+def validate_baggage_metadata_keys_value(value: str) -> None:
+    from litellm.integrations.otel.model.baggage import destination_metadata_keys_error
+
+    error: Final = destination_metadata_keys_error(value)
+    if error is not None:
+        raise ValueError(error)
+
+
 def validate_excluded_services_value(value: str) -> None:
     from litellm.integrations.otel.model.config import invalid_excluded_service_names
 
@@ -109,6 +145,15 @@ def validate_excluded_services_value(value: str) -> None:
         raise ValueError(
             f"Invalid excluded_services {value!r}: use {allowed}; 'none' must be used alone and names cannot be empty"
         )
+
+
+OTEL_DESTINATION_VALIDATORS: Final[Mapping[str, Callable[[str], None]]] = MappingProxyType(
+    {
+        CAPTURE_MESSAGE_CONTENT_VAR: validate_capture_message_content_value,
+        EXCLUDED_SERVICES_VAR: validate_excluded_services_value,
+        BAGGAGE_METADATA_KEYS_VAR: validate_baggage_metadata_keys_value,
+    }
+)
 
 
 # Hardcoded list of supported callback params to avoid runtime inspection issues with TypedDict
@@ -145,6 +190,8 @@ _supported_callback_params: Final[tuple[str, ...]] = (
     "newrelic_region",
     "signoz_ingestion_endpoint",
     "signoz_ingestion_key",
+    "mixpanel_project_token",
+    "mixpanel_region",
     "turn_off_message_logging",
 )
 
@@ -160,6 +207,8 @@ _request_blocked_callback_params: Final = frozenset(
         "newrelic_region",
         "signoz_ingestion_endpoint",
         "signoz_ingestion_key",
+        "mixpanel_project_token",
+        "mixpanel_region",
     }
 )
 
@@ -174,6 +223,8 @@ _trusted_overlay_callback_params: Final = frozenset(
         "newrelic_region",
         "signoz_ingestion_endpoint",
         "signoz_ingestion_key",
+        "mixpanel_project_token",
+        "mixpanel_region",
     }
 )
 
@@ -226,6 +277,14 @@ def initialize_standard_callback_dynamic_params(
                     standard_callback_dynamic_params[param] = (  # pyright: ignore[reportGeneralTypeIssues]  # several supported params predate their StandardCallbackDynamicParams fields
                         _param_value
                     )
+
+        disabled_callbacks: Final = kwargs.get("litellm_disabled_callbacks")
+        if isinstance(disabled_callbacks, list):
+            standard_callback_dynamic_params["litellm_disabled_callbacks"] = [
+                name.strip().lower()
+                for name in _CALLBACK_NAMES.validate_python(disabled_callbacks)
+                if isinstance(name, str)
+            ]
 
         for param, trusted_value in get_trusted_callback_params(kwargs):
             if param in _trusted_overlay_callback_params:

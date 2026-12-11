@@ -1,17 +1,22 @@
 import ast
+import asyncio
+import contextlib
 import contextvars
 import functools
 import inspect
 import itertools
+import json
 import logging
 import os
 import re
 import sys
-from collections.abc import Iterator, Mapping
+import threading
+import traceback
+from collections.abc import Awaitable, Callable, Iterator, Mapping
 from datetime import datetime
 from logging import Formatter
-from types import FrameType
-from typing import Final, TextIO
+from types import FrameType, MappingProxyType, TracebackType
+from typing import Final, Protocol, TextIO, TypeAlias
 from urllib.parse import unquote
 
 from pydantic import TypeAdapter
@@ -19,10 +24,17 @@ from typing_extensions import ReadOnly, TypedDict
 
 import litellm
 from litellm.constants import (
+    CREDENTIAL_FIELD_NAME_FRAGMENTS,
+    CREDENTIAL_FIELD_NAME_WORDS,
+    CREDENTIAL_HEADER_NAMES,
+    DEFAULT_MAX_RECURSE_DEPTH,
     LITELLM_TRUNCATED_PAYLOAD_FIELD,
     LITELLM_TRUNCATION_STDOUT_SAFEGUARD_NOTE,
     MAX_BASE64_LENGTH_STDOUT_LOG,
     MAX_STRING_LENGTH_STDOUT_LOG,
+    QUANTITY_FIELD_NAME_WORDS,
+    REDACTED_BY_LITELLM,
+    TRUNCATED_BASE64_MARKER,
 )
 from litellm.litellm_core_utils.env_utils import get_env_int
 from litellm.litellm_core_utils.safe_json_dumps import UNSERIALIZABLE_OBJECT, safe_dumps, safe_json_structure
@@ -91,6 +103,8 @@ _redact_string = redact_string
 
 _REDACTED_RECORD_ATTR: Final = "litellm_redacted"
 _REDACTED_STAMP: Final = object()
+_CALLER_ERROR_RECORD_ATTR: Final = "litellm_caller_error"
+CALLER_ERROR_LOG_EXTRA: Final = MappingProxyType({_CALLER_ERROR_RECORD_ATTR: True})
 _DECODED_LOG_PAYLOAD: Final = TypeAdapter(object)
 _UNREDACTED_SCALAR_TYPES: Final = (bool, int, float, type(None))
 
@@ -144,28 +158,81 @@ def redact_internal_details_from_client_message(value: str) -> str:
 
 _CLIENT_FIELDS: Final = TypeAdapter(dict[str, object])
 _CLIENT_ITEMS: Final = TypeAdapter(list[object])
+_CREDENTIAL_KEY_PROBE: Final = "key-name-probe"
+_FIELD_NAME_BOUNDARY: Final = re.compile(r"(?<=[a-z])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])|[^A-Za-z]+")
 
 
-def _redacted_client_field(key: str | None, value: object) -> object:
+def _redacted_client_key(key: str) -> str:
+    return redact_internal_details(redact_structured_value(None, key))
+
+
+def _names_a_credential(key: str | None) -> bool:
+    return redact_structured_value(key, _CREDENTIAL_KEY_PROBE) != _CREDENTIAL_KEY_PROBE
+
+
+def _names_a_credential_header(key: str | None) -> bool:
+    return key is not None and key.strip().lower().replace("_", "-") in CREDENTIAL_HEADER_NAMES
+
+
+def _names_a_credential_field(key: str | None, value: object) -> bool:
+    if key is None:
+        return False
+    words: Final = frozenset(_FIELD_NAME_BOUNDARY.sub(" ", key).lower().split())
+    if words & QUANTITY_FIELD_NAME_WORDS and not isinstance(value, str):
+        return False
+    compact: Final = "".join(character for character in key.lower() if character.isalnum())
+    return bool(words & CREDENTIAL_FIELD_NAME_WORDS) or any(
+        fragment in compact for fragment in CREDENTIAL_FIELD_NAME_FRAGMENTS
+    )
+
+
+def _embedded_json(value: str) -> object:
+    adapter: Final = _CLIENT_FIELDS if value.lstrip().startswith("{") else _CLIENT_ITEMS
+    try:
+        return adapter.validate_json(value)
+    except (ValueError, RecursionError):
+        return None
+
+
+def _redacted_embedded_json(key: str | None, value: str, depth: int) -> str:
+    """A string holding a JSON object or array has its fields redacted like the structured form."""
+    if not value.lstrip().startswith(("{", "[")):
+        return value
+    embedded: Final = _embedded_json(value)
+    if embedded is None:
+        return value
+    redacted: Final = _redacted_client_field(key, embedded, depth + 1)
+    return value if redacted == embedded else json.dumps(redacted, separators=(",", ":"))
+
+
+def _redacted_client_field(key: str | None, value: object, depth: int = 0) -> object:
+    if _names_a_credential_header(key) or _names_a_credential_field(key, value):
+        return REDACTED
     if isinstance(value, str):
-        return redact_internal_details(redact_structured_value(key, value))
+        return redact_internal_details(redact_structured_value(key, _redacted_embedded_json(key, value, depth)))
+    if isinstance(value, (dict, list, tuple)) and (depth > DEFAULT_MAX_RECURSE_DEPTH or _names_a_credential(key)):
+        return REDACTED
     if isinstance(value, dict):
         return {
-            child_key: _redacted_client_field(child_key, child)
+            _redacted_client_key(child_key): _redacted_client_field(child_key, child, depth + 1)
             for child_key, child in _CLIENT_FIELDS.validate_python(value).items()
         }
     if isinstance(value, (list, tuple)):
-        return [_redacted_client_field(key, child) for child in _CLIENT_ITEMS.validate_python(value)]
+        return [_redacted_client_field(key, child, depth + 1) for child in _CLIENT_ITEMS.validate_python(value)]
     if not isinstance(value, (int, float)):
         return value
     text: Final = str(value)
     return value if redact_structured_value(key, text) == text else REDACTED
 
 
-def redact_internal_details_from_client_fields(fields: Mapping[str, object]) -> object:
+def redact_internal_details_from_client_value(value: object) -> object:
     if not _ENABLE_SECRET_REDACTION:
-        return fields
-    return _redacted_client_field(None, dict(fields))
+        return value
+    return _redacted_client_field(None, value)
+
+
+def redact_internal_details_from_client_fields(fields: Mapping[str, object]) -> object:
+    return redact_internal_details_from_client_value(dict(fields))
 
 
 def _substituted_color_message(record: logging.LogRecord) -> str | None:
@@ -198,6 +265,78 @@ class SecretRedactionFilter(logging.Filter):
 
 
 _secret_filter: Final = SecretRedactionFilter()
+
+
+def debug_message_redaction_active() -> bool:
+    """True when process logs for this call must not contain message content.
+
+    The global setting covers every call. A request that opts in, or a parent call that
+    already did, covers just that call even when the global setting is off.
+    """
+    if litellm.turn_off_message_logging is True:
+        return True
+    from litellm.litellm_core_utils.initialize_dynamic_callback_params import message_logging_is_private
+
+    return message_logging_is_private()
+
+
+class MessageContentLogFilter(logging.Filter):
+    """Applies message-logging privacy to process logs, including debug lines."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        if not debug_message_redaction_active():
+            return True
+        try:
+            _redact_message_content_record(record)
+        except Exception:  # noqa: BLE001  # a failed redaction must not emit the original payload
+            record.msg = REDACTED_BY_LITELLM  # rebind-ok: Filter mutates the LogRecord
+            record.args = None  # rebind-ok: drop the payload that could not be redacted
+            record.exc_text = None  # rebind-ok: drop traceback text that could not be redacted
+            record.exc_info = None  # rebind-ok: prevent later handlers from rendering the original exception
+            for key in tuple(_record_attributes(record)):
+                if key not in _NON_EXTRA_RECORD_ATTRS:
+                    setattr(record, key, REDACTED_BY_LITELLM)
+        return True
+
+
+def _redact_message_content_record(record: logging.LogRecord) -> None:
+    from litellm.litellm_core_utils.redact_messages import redact_logged_message_content
+
+    redacted_args: Final = _redacted_log_args(record.args, redact_logged_message_content)
+    if redacted_args is not record.args:
+        record.args = redacted_args  # rebind-ok: Filter mutates the LogRecord
+    rendered: Final = redact_logged_message_content(record.getMessage())
+    record.msg = (
+        rendered if isinstance(rendered, str) else REDACTED_BY_LITELLM
+    )  # rebind-ok: Filter mutates the LogRecord
+    record.args = None  # rebind-ok: interpolation inputs have been consumed and redacted
+    exception: Final = record.exc_text or (
+        logging.Formatter().formatException(record.exc_info) if record.exc_info else None
+    )
+    if exception is not None:
+        redacted_exc: Final = redact_logged_message_content(exception)
+        record.exc_text = (  # rebind-ok: later formatters must only receive redacted traceback text
+            redact_secrets(redacted_exc) if isinstance(redacted_exc, str) else REDACTED_BY_LITELLM
+        )
+        record.exc_info = None  # rebind-ok: a host formatter must not render the original exception again
+    extras: Final = {
+        key: value for key, value in _record_attributes(record).items() if key not in _NON_EXTRA_RECORD_ATTRS
+    }
+    redacted_extras: Final = redact_logged_message_content(extras)
+    if isinstance(redacted_extras, dict):
+        for key in extras:
+            setattr(record, key, redacted_extras[key])
+
+
+def _redacted_log_args(args: object, redact: Callable[[object], object]) -> object:
+    if isinstance(args, tuple):
+        return tuple(redact(arg) for arg in args)
+    if isinstance(args, dict):
+        return redact(args)
+    return args
+
+
+_message_content_filter: Final = MessageContentLogFilter()
 
 
 _MAX_SCRUBBED_ACCESS_ARG: Final = 512
@@ -364,7 +503,7 @@ def _replace_base64_run(match: "re.Match[str]") -> str:
     run: Final = match.group(0)
     if not _looks_like_base64(run):
         return run
-    return f"[base64_data truncated: {format_base64_size(len(run))}]"
+    return f"{TRUNCATED_BASE64_MARKER}{format_base64_size(len(run))}]"
 
 
 def _collapse_base64_runs(text: str, limit: int) -> str:
@@ -452,6 +591,8 @@ def _render_message(record: logging.LogRecord) -> str:
 
 
 def _render_exception(record: logging.LogRecord) -> str | None:
+    if isinstance(record.exc_text, str):
+        return record.exc_text
     if not isinstance(record.exc_info, tuple) or len(record.exc_info) < 2 or record.exc_info[1] is None:
         return None
     try:
@@ -668,15 +809,20 @@ def _plain_log_format(stdout: TextIO | None, stderr: TextIO | None) -> str:
 
 
 class LevelRoutingStreamHandler(logging.StreamHandler):
-    """Writes records below WARNING and invalid-key warnings to stdout, others to stderr.
+    """Writes records below WARNING and caller-error warnings to stdout, others to stderr.
 
     Collectors that derive severity from the stream report every stderr line as an error.
-    Invalid-key warnings route to stdout so LITELLM_LOG=ERROR can suppress them.
+    Caller-error warnings (a malformed virtual key, a token count the provider refused) route
+    to stdout so LITELLM_LOG=ERROR can suppress them.
     """
 
     def emit(self, record: logging.LogRecord) -> None:
         is_stdout_record: Final = record.levelno < logging.WARNING or (
-            record.levelno == logging.WARNING and record.name == verbose_proxy_stdout_logger.name
+            record.levelno == logging.WARNING
+            and (
+                record.name == verbose_proxy_stdout_logger.name
+                or getattr(record, _CALLER_ERROR_RECORD_ATTR, False) is True
+            )
         )
         preferred: Final = sys.stdout if is_stdout_record else sys.stderr
         if preferred is None or getattr(preferred, "closed", False):
@@ -689,7 +835,7 @@ class LevelRoutingStreamHandler(logging.StreamHandler):
 def _parse_env_flag(value: str | None) -> bool:
     """Strict opt-in parse for a boolean env var such as JSON_LOGS: only "true" (any case) enables it.
 
-    Matches the reader in litellm-proxy-extras/_logging.py. The previous
+    Matches the reader in litellm/proxy-extras/_logging.py. The previous
     bool(os.getenv(...)) treated any non-empty value, including "false" and "0",
     as enabled.
     """
@@ -717,6 +863,7 @@ log_level: Final = os.getenv("LITELLM_LOG", "DEBUG")
 numeric_level: Final[int] = resolve_log_level(log_level)
 handler: Final = LevelRoutingStreamHandler()
 handler.setLevel(numeric_level)
+handler.addFilter(_message_content_filter)
 handler.addFilter(_secret_filter)
 handler.addFilter(_correlation_filter)
 
@@ -774,13 +921,13 @@ def _try_parse_embedded_python_dict(message: str) -> dict[str, object] | None:
 
 # Standard LogRecord attribute names - used to identify 'extra' fields.
 # Derived at runtime so we automatically include version-specific attrs (e.g. taskName).
-def _get_standard_record_attrs() -> frozenset:
+def _get_standard_record_attrs() -> frozenset[str]:
     """Standard LogRecord attribute names - excludes extra keys from logger.debug(..., extra={...})."""
     return frozenset(logging.LogRecord("", 0, "", 0, "", (), None).__dict__.keys())
 
 
 _STANDARD_RECORD_ATTRS: Final = _get_standard_record_attrs()
-_NON_EXTRA_RECORD_ATTRS: Final = _STANDARD_RECORD_ATTRS | {_REDACTED_RECORD_ATTR}
+_NON_EXTRA_RECORD_ATTRS: Final = _STANDARD_RECORD_ATTRS | {_REDACTED_RECORD_ATTR, _CALLER_ERROR_RECORD_ATTR}
 
 # CorrelationContextFilter is the only legitimate source for these two JSON fields;
 # see JsonFormatter.format() for why they're excluded from the generic message-content
@@ -792,12 +939,12 @@ class JsonFormatter(Formatter):
     def __init__(self):
         super().__init__()
 
-    def formatTime(self, record, datefmt=None):
+    def formatTime(self, record: logging.LogRecord, datefmt: str | None = None):
         # Use datetime to format the timestamp in ISO 8601 format
         dt: Final = datetime.fromtimestamp(record.created)
         return dt.isoformat()
 
-    def format(self, record):
+    def format(self, record: logging.LogRecord):
         message_str: Final = _ANSI_ESCAPE.sub("", record.getMessage())
         json_record: Final[dict[str, object]] = {
             "message": message_str,
@@ -842,12 +989,50 @@ class JsonFormatter(Formatter):
         if "logger" not in json_record:
             json_record["logger"] = f"{record.filename}:{record.lineno}"
 
-        if record.exc_info:
+        if record.exc_info or record.exc_text:
             json_record["stacktrace"] = record.exc_text or self.formatException(record.exc_info)
 
         return safe_dumps(
             json_record if _is_redacted(record) or not _ENABLE_SECRET_REDACTION else _redact_json_record(json_record)
         )
+
+
+RUST_FIELDS_RECORD_ATTR: Final = "rust_fields"
+_RUST_FIELDS: Final = TypeAdapter(dict[str, object])
+
+
+RUST_LOG_DRAIN_TIMEOUT_SECONDS: Final = 5.0
+
+
+def _rust_log_lines_delivered() -> Awaitable[None]:
+    from litellm.rust_bridge._rust import rust_log_lines_delivered
+
+    return rust_log_lines_delivered()
+
+
+async def drain_rust_log_lines(
+    timeout: float, delivered: Callable[[], Awaitable[None]] = _rust_log_lines_delivered
+) -> None:
+    """Waits up to ``timeout`` seconds for every log line Rust queued so far to go through the handlers; for the
+    shutdown path."""
+    # A stalled handler holds its lock, so logging the timeout here would block on that handler too
+    with contextlib.suppress(asyncio.TimeoutError):
+        await asyncio.wait_for(delivered(), timeout=timeout)
+
+
+def _rust_fields_suffix(record: logging.LogRecord) -> str:
+    """The fields as ``[name=value ...]``. Each value is JSON, so a newline or control code in it cannot start a
+    line, and the fields together are held to the base64 and length limits a message is."""
+    fields: Final = _record_attributes(record).get(RUST_FIELDS_RECORD_ATTR)
+    if not isinstance(fields, dict) or not fields:
+        return ""
+    named: Final = _RUST_FIELDS.validate_python(fields)
+    rendered: Final = " ".join(f"{name}={safe_dumps(value)}" for name, value in named.items())
+    base64_limit: Final = _get_max_base64_length_stdout_log()
+    collapsed: Final = _collapse_base64_runs(rendered, base64_limit) if base64_limit > 0 else rendered
+    text_limit: Final = _get_max_string_length_stdout_log() if record.levelno >= logging.INFO else 0
+    bounded: Final = _truncate_for_stdout_log(collapsed, text_limit) if 0 < text_limit < len(collapsed) else collapsed
+    return f" [{bounded}]"
 
 
 class CorrelationPlainFormatter(logging.Formatter):
@@ -861,7 +1046,8 @@ class CorrelationPlainFormatter(logging.Formatter):
     def format(self, record: logging.LogRecord) -> str:
         rendered: Final = super().format(record)
         uncolored: Final = rendered if self._fmt == _COLOR_LOG_FORMAT else _ANSI_ESCAPE.sub("", rendered)
-        formatted: Final = uncolored if _is_redacted(record) else redact_string(uncolored)
+        with_fields: Final = uncolored + _rust_fields_suffix(record)
+        formatted: Final = with_fields if _is_redacted(record) else redact_string(with_fields)
         trace_id: Final = getattr(record, "trace_id", None)
         session_id: Final = getattr(record, "session_id", None)
         if not trace_id and not session_id:
@@ -874,48 +1060,114 @@ class CorrelationPlainFormatter(logging.Formatter):
         return f"{formatted} [{' '.join(parts)}]"
 
 
+_ExcInfo: TypeAlias = tuple[type[BaseException], BaseException, TracebackType | None]
+
+
+def _raise_site(exc_info: _ExcInfo | None) -> tuple[str, int]:
+    frames: Final = traceback.extract_tb(exc_info[2]) if exc_info is not None else traceback.StackSummary()
+    if not frames:
+        return "", 0
+    return frames[-1].filename, frames[-1].lineno or 0
+
+
+def _exception_record(message: str, exc_info: _ExcInfo | None) -> logging.LogRecord:
+    pathname, lineno = _raise_site(exc_info)
+    return logging.LogRecord(
+        name="LiteLLM",
+        level=logging.ERROR,
+        pathname=pathname,
+        lineno=lineno,
+        msg=message,
+        args=(),
+        exc_info=exc_info,
+    )
+
+
+def _exc_info(
+    exc_type: type[BaseException], exc_value: BaseException | None, exc_traceback: TracebackType | None
+) -> _ExcInfo | None:
+    return None if exc_value is None else (exc_type, exc_value, exc_traceback)
+
+
+def _object_repr(obj: object) -> str:
+    try:
+        return repr(obj)
+    except Exception:  # noqa: BLE001  # mirrors CPython's default unraisablehook, which never lets a repr fail it
+        return "<object repr() failed>"
+
+
+def _unraisable_message(unraisable: "sys.UnraisableHookArgs") -> str:
+    err_msg: Final = unraisable.err_msg or "Exception ignored in"
+    return err_msg if unraisable.object is None else f"{err_msg}: {_object_repr(unraisable.object)}"
+
+
+def _thread_message(args: threading.ExceptHookArgs) -> str:
+    thread_name: Final = args.thread.name if args.thread is not None else str(threading.get_ident())
+    return f"Exception in thread {thread_name}"
+
+
+def _json_stream_handler(formatter: Formatter, *, correlate: bool) -> LevelRoutingStreamHandler:
+    json_handler: Final = LevelRoutingStreamHandler()
+    json_handler.setFormatter(formatter)
+    json_handler.addFilter(_diagnostic_filter)
+    json_handler.addFilter(_secret_filter)
+    if correlate:
+        json_handler.addFilter(_correlation_filter)
+    json_handler.setLevel(logging.WARNING)
+    return json_handler
+
+
+def _is_python_last_resort(last_resort: logging.Handler | None) -> bool:
+    return type(last_resort).__module__ == "logging" and type(last_resort).__qualname__ == "_StderrHandler"
+
+
 # Function to set up exception handlers for JSON logging
-def _setup_json_exception_handlers(formatter):
-    # Create a handler with JSON formatting for exceptions
-    error_handler: Final = logging.StreamHandler()
-    error_handler.setFormatter(formatter)
-    error_handler.addFilter(_diagnostic_filter)
-    error_handler.addFilter(_secret_filter)
-    error_handler.addFilter(_correlation_filter)
+def _setup_json_exception_handlers(formatter: Formatter):
+    error_handler: Final = _json_stream_handler(formatter, correlate=True)
+    python_unraisablehook: Final = sys.__unraisablehook__
+    is_finalizing: Final = sys.is_finalizing
 
     # Setup excepthook for uncaught exceptions
-    def json_excepthook(exc_type, exc_value, exc_traceback):
-        record: Final = logging.LogRecord(
-            name="LiteLLM",
-            level=logging.ERROR,
-            pathname="",
-            lineno=0,
-            msg=str(exc_value),
-            args=(),
-            exc_info=(exc_type, exc_value, exc_traceback),
+    def json_excepthook(
+        exc_type: type[BaseException], exc_value: BaseException, exc_traceback: TracebackType | None
+    ) -> None:
+        error_handler.handle(_exception_record(str(exc_value), (exc_type, exc_value, exc_traceback)))
+
+    def json_unraisablehook(unraisable: "sys.UnraisableHookArgs") -> None:
+        if is_finalizing():
+            python_unraisablehook(unraisable)
+            return
+        record: Final = _exception_record(
+            _unraisable_message(unraisable),
+            _exc_info(unraisable.exc_type, unraisable.exc_value, unraisable.exc_traceback),
         )
-        error_handler.handle(record)
+        contextvars.Context().run(error_handler.handle, record)
+
+    def json_thread_excepthook(args: threading.ExceptHookArgs) -> None:
+        if args.exc_type is SystemExit:
+            return
+        error_handler.handle(
+            _exception_record(_thread_message(args), _exc_info(args.exc_type, args.exc_value, args.exc_traceback))
+        )
 
     sys.excepthook = json_excepthook
+    if sys.unraisablehook is sys.__unraisablehook__:
+        sys.unraisablehook = json_unraisablehook
+    if threading.excepthook is threading.__excepthook__:
+        threading.excepthook = json_thread_excepthook
+    if _is_python_last_resort(logging.lastResort):
+        logging.lastResort = _json_stream_handler(formatter, correlate=False)
 
     # Configure asyncio exception handler if possible
     try:
         import asyncio
 
-        def async_json_exception_handler(loop, context):
+        def async_json_exception_handler(loop: asyncio.AbstractEventLoop, context):
             exception: Final = context.get("exception")
             if exception:
-                exc_type: Final = type(exception)
-                record: Final = logging.LogRecord(
-                    name="LiteLLM",
-                    level=logging.ERROR,
-                    pathname="",
-                    lineno=0,
-                    msg=str(exception),
-                    args=(),
-                    exc_info=(exc_type, exception, exception.__traceback__),
+                error_handler.handle(
+                    _exception_record(str(exception), (type(exception), exception, exception.__traceback__))
                 )
-                error_handler.handle(record)
             else:
                 loop.default_exception_handler(context)
 
@@ -936,9 +1188,12 @@ else:
 
     handler.setFormatter(formatter)
 
+
+class WarningLogger(Protocol):
+    def warning(self, msg: str, /, *args: object) -> None: ...
+
+
 verbose_proxy_logger = logging.getLogger("LiteLLM Proxy")
-# Malformed virtual key rejections log through this child; LevelRoutingStreamHandler
-# writes its WARNING records to stdout. It has no handler or level of its own.
 verbose_proxy_stdout_logger: Final = verbose_proxy_logger.getChild("stdout")
 verbose_router_logger = logging.getLogger("LiteLLM Router")
 verbose_logger = logging.getLogger("LiteLLM")
@@ -950,6 +1205,11 @@ verbose_logger.addHandler(handler)
 
 # Filters attached to the logger, not the handler, survive callers swapping in their own
 # handlers (JSON mode, uvicorn log config, a host app's root handler).
+# Message redaction runs first so a later filter cannot format the prompt into the line.
+verbose_logger.filters.insert(0, _message_content_filter)
+verbose_router_logger.filters.insert(0, _message_content_filter)
+verbose_proxy_logger.filters.insert(0, _message_content_filter)
+verbose_proxy_stdout_logger.filters.insert(0, _message_content_filter)
 verbose_router_logger.addFilter(_diagnostic_filter)
 verbose_proxy_logger.addFilter(_diagnostic_filter)
 verbose_proxy_stdout_logger.addFilter(_diagnostic_filter)
@@ -1016,19 +1276,6 @@ def _startup_json_handler() -> logging.Handler:
     return handler
 
 
-def _suppress_loggers():
-    """Suppress noisy loggers at INFO level"""
-    # Suppress httpx request logging at INFO level
-    httpx_logger: Final = logging.getLogger("httpx")
-    httpx_logger.setLevel(logging.WARNING)
-
-    # Suppress APScheduler logging at INFO level
-    apscheduler_executors_logger: Final = logging.getLogger("apscheduler.executors.default")
-    apscheduler_executors_logger.setLevel(logging.WARNING)
-    apscheduler_scheduler_logger: Final = logging.getLogger("apscheduler.scheduler")
-    apscheduler_scheduler_logger.setLevel(logging.WARNING)
-
-
 _REDACTED_THIRD_PARTY_LOGGERS: Final[tuple[str, ...]] = (
     "apscheduler.executors.default",
     "apscheduler.scheduler",
@@ -1073,8 +1320,6 @@ def _redact_third_party_loggers() -> None:
         logging.getLogger(name).addFilter(_access_log_filter)
 
 
-# Call the suppression function
-_suppress_loggers()
 _redact_third_party_loggers()
 
 ALL_LOGGERS: Final = [
@@ -1112,6 +1357,7 @@ def _initialize_loggers_with_handler(handler: logging.Handler):
     - Adds a handler to each logger
     - Prevents bubbling to parent/root (critical to prevent duplicate JSON logs)
     """
+    handler.addFilter(_message_content_filter)
     handler.addFilter(_secret_filter)
     handler.addFilter(_correlation_filter)
     for lg in _get_loggers_to_initialize():
@@ -1122,7 +1368,7 @@ def _initialize_loggers_with_handler(handler: logging.Handler):
         logging.getLogger().setLevel(resolve_log_level(configured_level))
 
 
-def _get_uvicorn_json_log_config():
+def _get_uvicorn_json_log_config() -> Mapping[str, object]:
     """
     Generate a uvicorn log_config dictionary that applies JSON formatting to all loggers.
 
@@ -1228,9 +1474,19 @@ def print_verbose(print_statement: object, *args: object) -> None:
         if not set_verbose:
             return
         message: Final = str(print_statement) % args if args else str(print_statement)
-        print(redact_secrets(message))  # noqa: T201
+        printable: Final = _message_for_print(message)
+        print(redact_secrets(printable))  # noqa: T201  # set_verbose prints the line it logs
     except Exception:
         pass
+
+
+def _message_for_print(message: str) -> str:
+    if not debug_message_redaction_active():
+        return message
+    from litellm.litellm_core_utils.redact_messages import redact_logged_message_content
+
+    redacted: Final = redact_logged_message_content(message)
+    return redacted if isinstance(redacted, str) else message
 
 
 def is_debugging_on() -> bool:
