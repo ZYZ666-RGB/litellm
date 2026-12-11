@@ -2,10 +2,10 @@ from collections.abc import Iterator
 from typing import Final
 from unittest.mock import AsyncMock, MagicMock
 
-import orjson
+import meteorjson
 import pytest
 import respx
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
 from fastapi.testclient import TestClient
 
 import litellm
@@ -19,9 +19,11 @@ from litellm.proxy._types import (
     UserAPIKeyAuth,
 )
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
+from litellm.proxy.common_utils.http_parsing_utils import read_request_body
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
 from litellm.proxy.route_llm_request import ProxyMissingRequiredParamError
 from litellm.proxy.search_endpoints.endpoints import router, search
+from litellm.redis.stores.auth_cache import AuthObject
 
 TAVILY_SEARCH_URL: Final = "https://api.tavily.com/search"
 TAVILY_RESULT: Final = {"title": "LiteLLM", "url": "https://docs.litellm.ai", "content": "LLM gateway"}
@@ -86,7 +88,7 @@ def _cache_team(cache: UserApiKeyCache, search_tools: list[str]) -> None:
         object_permission_id="op-team",
         object_permission=LiteLLM_ObjectPermissionTable(object_permission_id="op-team", search_tools=search_tools),
     )
-    cache.set_cache(key="team_id:team-1", value=team)
+    cache.set_cache(AuthObject.team("team-1"), team)
 
 
 @pytest.mark.parametrize(
@@ -139,9 +141,89 @@ def test_direct_search_body_tool_name_is_denied_under_search_tool_deny_by_defaul
     assert tavily.call_count == 0
 
 
+JSON_SEARCH_BODY: Final = meteorjson.dumps({"search_tool_name": "search-a", "query": "what is litellm"})
+MULTIPART_SEARCH_BODY: Final = (
+    b'--abc\r\nContent-Disposition: form-data; name="query"\r\n\r\nwhat is litellm\r\n--abc--\r\n'
+)
+
+
+@pytest.mark.parametrize(
+    ("content_type", "body"),
+    [
+        ("application/x-www-form-urlencoded", JSON_SEARCH_BODY),
+        ("Application/X-WWW-Form-Urlencoded", JSON_SEARCH_BODY),
+        ("multipart/form-data; boundary=abc", MULTIPART_SEARCH_BODY),
+    ],
+)
+@pytest.mark.parametrize("path", ["/v1/search", "/search", "/v1/search/search-a", "/search/search-a"])
+def test_form_labelled_body_already_read_by_auth_is_a_415_naming_the_json_header(
+    path: str, content_type: str, body: bytes, tavily: respx.Route
+) -> None:
+    caller: Final = UserAPIKeyAuth(api_key="<API_KEY>")
+
+    async def auth_that_reads_the_body(request: Request) -> UserAPIKeyAuth:
+        await read_request_body(request)
+        return caller
+
+    client: Final = _client(caller)
+    app: Final = client.app
+    assert isinstance(app, FastAPI)
+    app.dependency_overrides[user_api_key_auth] = auth_that_reads_the_body
+
+    response: Final = client.post(path, content=body, headers={"content-type": content_type})
+
+    assert response.status_code == 415, response.text
+    assert response.json()["error"] == {
+        "message": "Send the request body as JSON with the header 'Content-Type: application/json'",
+        "type": "invalid_request_error",
+        "param": "content-type",
+        "code": "415",
+    }
+    assert tavily.call_count == 0
+
+
+@pytest.mark.parametrize(
+    "content_type", ["Application/X-WWW-Form-Urlencoded; charset=utf-8", "Multipart/Form-Data; boundary=abc"]
+)
+def test_form_labelled_json_body_that_is_still_readable_runs_the_search(
+    monkeypatch: pytest.MonkeyPatch, cache: UserApiKeyCache, tavily: respx.Route, content_type: str
+) -> None:
+    monkeypatch.setattr(proxy_server, "general_settings", {})
+    _cache_team(cache, [])
+    caller: Final = _team_key([])
+
+    async def auth_that_reads_the_body(request: Request) -> UserAPIKeyAuth:
+        await read_request_body(request)
+        return caller
+
+    client: Final = _client(caller)
+    app: Final = client.app
+    assert isinstance(app, FastAPI)
+    app.dependency_overrides[user_api_key_auth] = auth_that_reads_the_body
+
+    response: Final = client.post("/v1/search", content=JSON_SEARCH_BODY, headers={"content-type": content_type})
+
+    assert response.status_code == 200, response.text
+    assert response.json()["results"][0]["url"] == TAVILY_RESULT["url"]
+    assert tavily.call_count == 1
+
+
+@pytest.mark.parametrize("body", [b"query=what+is+litellm", b"[1,2]", b'"what is litellm"'])
+def test_non_object_body_under_a_form_label_starlette_does_not_parse_is_a_415(body: bytes, tavily: respx.Route) -> None:
+    response: Final = _client(UserAPIKeyAuth(api_key="<API_KEY>")).post(
+        "/v1/search/search-a",
+        content=body,
+        headers={"content-type": "Application/X-WWW-Form-Urlencoded; charset=utf-8"},
+    )
+
+    assert response.status_code == 415, response.text
+    assert response.json()["error"]["param"] == "content-type"
+    assert tavily.call_count == 0
+
+
 def _json_request(body: dict[str, object]) -> MagicMock:
     request = MagicMock()
-    request.body = AsyncMock(return_value=orjson.dumps(body))
+    request.body = AsyncMock(return_value=meteorjson.dumps(body))
     request.headers = {}
     return request
 
@@ -284,6 +366,111 @@ def test_direct_search_authorizes_the_requested_tool_over_completion_model(
 
     assert response.status_code == expected_status, response.text
     assert tavily.call_count == (1 if expected_status == 200 else 0)
+
+
+def _deepseek_router() -> Router:
+    return Router(
+        model_list=[],
+        search_tools=[
+            {
+                "search_tool_name": "deepseek-web",
+                "litellm_params": {"search_provider": "deepseek", "api_key": "test-deepseek-key"},
+            }
+        ],
+        num_retries=0,
+    )
+
+
+@pytest.fixture
+def deepseek_http(monkeypatch: pytest.MonkeyPatch) -> Iterator[respx.MockRouter]:
+    monkeypatch.setattr(  # test-quality-ok: respx needs HTTPX enabled to fake the provider HTTP boundary.
+        litellm,
+        "disable_aiohttp_transport",
+        True,
+    )
+    monkeypatch.setattr(proxy_server, "general_settings", {})
+    monkeypatch.setattr(proxy_server, "llm_router", _deepseek_router())
+    litellm.in_memory_llm_clients_cache.flush_cache()
+    with respx.mock(assert_all_called=False) as mock:
+        yield mock
+    litellm.in_memory_llm_clients_cache.flush_cache()
+
+
+def test_tools_fetch_returns_the_page_and_bills_the_configured_tool(deepseek_http: respx.MockRouter) -> None:
+    deepseek_http.post("https://api.deepseek.com/v1/tools/fetch").respond(
+        200, json={"title": "Example article", "content": "# Example article"}
+    )
+
+    response: Final = _client(UserAPIKeyAuth(user_role=LitellmUserRoles.PROXY_ADMIN)).post(
+        "/v1/tools/fetch/deepseek-web", json={"url": "https://example.com/article"}
+    )
+
+    assert response.status_code == 200, response.text
+    assert response.json() == {
+        "object": "fetch",
+        "title": "Example article",
+        "content": "# Example article",
+        "url": "https://example.com/article",
+    }
+    sent: Final = deepseek_http.calls.last.request
+    assert sent.url == "https://api.deepseek.com/v1/tools/fetch"
+    assert sent.headers["authorization"] == "Bearer test-deepseek-key"
+    assert meteorjson.loads(sent.content) == {"url": "https://example.com/article"}
+
+
+def test_tools_search_sends_count_as_deepseek_count(deepseek_http: respx.MockRouter) -> None:
+    deepseek_http.post("https://api.deepseek.com/v1/tools/search").respond(
+        200,
+        json={"results": [{"title": "LiteLLM", "url": "https://docs.litellm.ai", "snippet": "gateway"}]},
+    )
+
+    response: Final = _client(UserAPIKeyAuth(user_role=LitellmUserRoles.PROXY_ADMIN)).post(
+        "/v1/tools/search/deepseek-web",
+        json={"query": "litellm", "count": 500, "need_content": True},
+    )
+
+    assert response.status_code == 200, response.text
+    assert response.json()["results"][0]["url"] == "https://docs.litellm.ai"
+    assert meteorjson.loads(deepseek_http.calls.last.request.content) == {
+        "query": "litellm",
+        "count": 50,
+        "need_content": True,
+    }
+
+
+def test_fetch_on_a_non_deepseek_tool_is_rejected_before_the_call(monkeypatch, cache, tavily) -> None:
+    monkeypatch.setattr(proxy_server, "general_settings", {})
+
+    response: Final = _client(UserAPIKeyAuth(user_role=LitellmUserRoles.PROXY_ADMIN)).post(
+        "/v1/tools/fetch/search-a", json={"url": "https://example.com/article"}
+    )
+
+    assert response.status_code == 400, response.text
+    assert "deepseek" in response.json()["error"]["message"]
+    assert tavily.call_count == 0
+
+
+@pytest.mark.parametrize("path", ["/v1/search/deepseek-web", "/search/deepseek-web", "/v1/tools/search/deepseek-web"])
+def test_search_routes_do_not_accept_fetch_url(deepseek_http: respx.MockRouter, path: str) -> None:
+    fetch: Final = deepseek_http.post("https://api.deepseek.com/v1/tools/fetch").respond(
+        200, json={"title": "Example article", "content": "# Example article"}
+    )
+
+    response: Final = _client(UserAPIKeyAuth(user_role=LitellmUserRoles.PROXY_ADMIN)).post(
+        path, json={"query": "litellm", "fetch_url": "https://example.com/article"}
+    )
+
+    assert response.status_code == 400, response.text
+    assert response.json()["error"]["param"] == "fetch_url"
+    assert fetch.call_count == 0
+
+
+def test_fetch_routes_count_as_llm_api_routes() -> None:
+    from litellm.proxy.auth.route_checks import RouteChecks
+
+    assert RouteChecks.is_llm_api_route("/v1/tools/fetch/deepseek-web")
+    assert RouteChecks.is_llm_api_route("/v1/fetch/deepseek-web")
+    assert RouteChecks.is_llm_api_route("/v1/tools/search/deepseek-web")
 
 
 def test_list_search_tools_reads_the_router_search_tools(monkeypatch: pytest.MonkeyPatch) -> None:
